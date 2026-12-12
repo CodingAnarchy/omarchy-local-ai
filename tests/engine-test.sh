@@ -3182,6 +3182,13 @@ with patch.object(a, "LINGER_DIR", str(linger_dir)), patch.object(a, "known_mode
     refuse.clear()
     check("keep --off keeps its record until lingering is off, so a retry still lets go of it",
           a.cmd_keep(["--off"]) == 0 and Path(a.quadlet_path("model")).read_text() == unit_text and not (linger_dir / user).exists() and not a.kept())
+    a.cmd_keep([])
+    def use_while_disabling(enable):
+      (linger_dir / user).unlink()
+      a.write_atomic(a.quadlet_path("late"), render_unit())
+    with patch.object(a, "known_models", return_value=["model", "late"]), patch.object(a, "set_linger", side_effect=use_while_disabling):
+      a.cmd_keep(["--off"])
+    check("a unit a use writes while keep --off waits on lingering is tied back too", "PartOf=graphical-session.target" in Path(a.quadlet_path("late")).read_text())
     (linger_dir / user).touch()
     a.cmd_keep([])
     a.cmd_keep(["--off"])

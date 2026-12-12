@@ -5710,24 +5710,29 @@ def cmd_keep(argv):
   if args.active:
     return 0 if kept() and lingering() else 1
   if args.off:
-    # Lingering goes only if keep turned it on: the user may linger for something else. The
-    # record goes last, so a refused or cancelled step leaves it for a retry to finish.
+    # Lingering goes only if keep turned it on: the user may linger for something else. It goes
+    # first and outside the lock, since it can wait on a password: refused, models stay fully kept
+    # and a retry starts clean. Tying the units back and dropping the record then share one hold
+    # of the lock, so no use or update between them can see kept() and write an untied unit.
     turned_on = _read(keep_path()) == "linger=keep"
-    tie_units_to_session(True)
     if turned_on and lingering():
       set_linger(False)
-    with contextlib.suppress(FileNotFoundError):
-      os.unlink(keep_path())
+    with Lock():
+      tie_units_to_session(True)
+      with contextlib.suppress(FileNotFoundError):
+        os.unlink(keep_path())
     say("Running models now stop at logout again.")
     return 0
   turned_on = not lingering()
   if turned_on:
     set_linger(True)
   # Rewritten whenever keep turns lingering on, even if already kept, so --off undoes what keep did.
-  if turned_on or not kept():
-    ensure_dir(state_dir())
-    write_atomic(keep_path(), "linger=keep\n" if turned_on else "linger=already\n")
-  tie_units_to_session(False)
+  # Under the same lock as untying, mirroring --off.
+  with Lock():
+    if turned_on or not kept():
+      ensure_dir(state_dir())
+      write_atomic(keep_path(), "linger=keep\n" if turned_on else "linger=already\n")
+    tie_units_to_session(False)
   say("Models keep running with nobody logged in. They still don't start on their own after a reboot: start them with 'omarchy models start'.")
   return 0
 
