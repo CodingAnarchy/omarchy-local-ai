@@ -5677,21 +5677,27 @@ def set_linger(enable):
 def tie_units_to_session(tie):
   """Takes the graphical-session tie out of every written model unit, or puts it back. Under the
   lock, so a unit use, update or remove is replacing is never written back. A running model's
-  dependencies change at the daemon-reload. Returns the models changed."""
+  dependencies change at the daemon-reload, which runs whenever any unit is written, not only
+  when this call changed one: a retry after a failed reload finds the files already right and
+  must still load them. Returns the models changed."""
   changed = []
+  written = False
   with Lock():
     for rid in known_models():
       path = quadlet_path(rid)
       text = _read(path)
       if not text:
         continue
-      untied = SESSION_TIE_RE.sub("", text)
+      written = True
+      untied = SESSION_TIE_RE.sub("", text + "\n")
       fixed = UNIT_DESCRIPTION_RE.sub(lambda match: match[1] + "".join(line + "\n" for line in SESSION_TIE), untied, count=1) if tie else untied
-      if fixed != text:
+      if fixed != text + "\n":
         write_atomic(path, fixed)
         changed.append(rid)
-    if changed:
-      systemctl("daemon-reload")
+    if written:
+      reload = systemctl("daemon-reload")
+      if reload.returncode != 0:
+        raise LocalError(f"systemctl --user daemon-reload failed, so running models keep their old logout behavior until it succeeds: {(reload.stderr or '').strip()}")
   return changed
 
 
@@ -5704,19 +5710,21 @@ def cmd_keep(argv):
   if args.active:
     return 0 if kept() and lingering() else 1
   if args.off:
-    # Lingering goes only if keep turned it on: the user may linger for something else.
-    turned_on = _read(keep_path()).strip() == "linger=keep"
-    with contextlib.suppress(FileNotFoundError):
-      os.unlink(keep_path())
+    # Lingering goes only if keep turned it on: the user may linger for something else. The
+    # record goes last, so a refused or cancelled step leaves it for a retry to finish.
+    turned_on = _read(keep_path()) == "linger=keep"
     tie_units_to_session(True)
     if turned_on and lingering():
       set_linger(False)
+    with contextlib.suppress(FileNotFoundError):
+      os.unlink(keep_path())
     say("Running models now stop at logout again.")
     return 0
   turned_on = not lingering()
   if turned_on:
     set_linger(True)
-  if not kept():
+  # Rewritten whenever keep turns lingering on, even if already kept, so --off undoes what keep did.
+  if turned_on or not kept():
     ensure_dir(state_dir())
     write_atomic(keep_path(), "linger=keep\n" if turned_on else "linger=already\n")
   tie_units_to_session(False)
