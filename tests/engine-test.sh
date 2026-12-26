@@ -2648,15 +2648,17 @@ with patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0, std
   check("remove stops the setup's unit first", ("stop", a.install_unit("dismissed")) in [call.args for call in stop.call_args_list])
 
 # Stopped mid-load, systemd skips ExecStop and conmon ignores SIGTERM: the container goes first.
-for state, removed in (("activating", True), ("active", False)):
+# One holding a Qualcomm NPU gets time to let go of it.
+for state, removed, devices, grace in (("activating", True, ["render"], "0"), ("activating", True, ["fastrpc"], "10"), ("active", False, ["fastrpc"], "")):
   calls = []
   with patch.object(a, "unit_props", return_value={"ActiveState": state}), \
+       patch.object(a, "load_model", return_value={"runtime": {"run": {"devices": devices}}}), \
        patch.object(a, "systemctl", side_effect=lambda *args, **_: calls.append(args)), \
        patch.object(a.subprocess, "run", side_effect=lambda argv, **_: calls.append(tuple(argv))):
     a.stop_unit("loading")
   unit, container = a.unit_name("loading"), a.unit_base("loading")
-  expected = [("stop", "--no-block", unit), ("podman", "rm", "-v", "-f", "-i", "-t", "0", container), ("stop", unit), ("reset-failed", unit)] if removed else [("stop", unit), ("reset-failed", unit)]
-  check(f"stopping a model that is {state} {'removes its container' if removed else 'leaves it to ExecStop'} and clears a failed state", calls == expected, repr(calls))
+  expected = [("stop", "--no-block", unit), ("podman", "rm", "-v", "-f", "-i", "-t", grace, container), ("stop", unit), ("reset-failed", unit)] if removed else [("stop", unit), ("reset-failed", unit)]
+  check(f"stopping a model on {devices[0]} that is {state} {'removes its container' if removed else 'leaves it to ExecStop'} and clears a failed state", calls == expected, repr(calls))
 a.clear_error("loading")
 with patch.dict(os.environ, {"SERVICE_RESULT": "exit-code"}), patch.object(a, "unit_props", return_value={"InactiveExitTimestamp": "@1"}), patch.object(a, "write_status") as written:
   a.cmd_status(["--write", "--stopped", "loading"])

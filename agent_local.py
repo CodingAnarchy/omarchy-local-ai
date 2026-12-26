@@ -3395,7 +3395,10 @@ def stop_unit(rid):
     systemctl("reset-failed", unit_name(rid))
     return result
   systemctl("stop", "--no-block", unit_name(rid))
-  subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", "0", unit_base(rid)], capture_output=True)
+  # Killed while it holds a Qualcomm NPU, a server can leave it unusable until a reboot.
+  devices = (load_model(rid) or {}).get("runtime", {}).get("run", {}).get("devices", [])
+  grace = "10" if "fastrpc" in devices else "0"
+  subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", grace, unit_base(rid)], capture_output=True)
   result = systemctl("stop", unit_name(rid))
   systemctl("reset-failed", unit_name(rid))
   return result
