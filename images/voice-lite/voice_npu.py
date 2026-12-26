@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -15,6 +16,8 @@ import numpy as np
 
 PORT = 8087
 SAMPLE_RATE = 16000
+# Parakeet's encoder as compiled for Intel's NPU, which takes 20 seconds. Setup does it once, by running this file.
+COMPILED = Path("/prepared/encoder.blob")
 # HexEngine lets go of the NPU after 6 seconds without a request, and takes most of a second to take it back.
 IDLE_SECONDS = 5
 
@@ -174,15 +177,28 @@ class ParakeetOpenVINO(Recognizer):
 
     core = openvino.Core()
 
-    def load(name: str, device: str = "CPU", **options):
-      return core.compile_model(directory / f"parakeet_{name}.xml", device, options).create_infer_request()
+    def load(name: str, threads: int):
+      options = {"INFERENCE_NUM_THREADS": threads}
+      return core.compile_model(directory / f"parakeet_{name}.xml", "CPU", options).create_infer_request()
 
-    self._features = load("melspectogram", INFERENCE_NUM_THREADS=2)
-    self._encoder = load("encoder", "NPU", PERFORMANCE_HINT="LATENCY")
-    self._decoder = load("decoder", INFERENCE_NUM_THREADS=1)
-    self._joint = load("joint", INFERENCE_NUM_THREADS=1)
+    self._features = load("melspectogram", 2)
+    self._encoder = self._load_encoder(core, directory)
+    self._decoder = load("decoder", 1)
+    self._joint = load("joint", 1)
     vocabulary = json.loads((directory / "parakeet_v3_vocab.json").read_text(encoding="utf-8"))
     self._tokens = {int(token): text for token, text in vocabulary.items()}
+
+  @staticmethod
+  def compile(core, directory: Path):
+    return core.compile_model(directory / "parakeet_encoder.xml", "NPU", {"PERFORMANCE_HINT": "LATENCY"})
+
+  def _load_encoder(self, core, directory: Path):
+    if COMPILED.is_file():
+      try:
+        return core.import_model(COMPILED.read_bytes(), "NPU").create_infer_request()
+      except RuntimeError as error:
+        print(f"voice-server: compiling the encoder again: {error}", flush=True)
+    return self.compile(core, directory).create_infer_request()
 
   def _transcribe(self, samples: np.ndarray) -> str:
     with self._lock:
@@ -218,3 +234,11 @@ class ParakeetOpenVINO(Recognizer):
       frame += skip
     pieces = (self._tokens[token] for token in tokens)
     return "".join(piece for piece in pieces if not piece.startswith("<")).replace("\u2581", " ").strip()
+
+
+if __name__ == "__main__":
+  import openvino
+
+  partial = COMPILED.with_suffix(".partial")
+  partial.write_bytes(ParakeetOpenVINO.compile(openvino.Core(), Path(sys.argv[1])).export_model().getbuffer())
+  partial.replace(COMPILED)
