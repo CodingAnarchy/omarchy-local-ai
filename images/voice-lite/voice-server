@@ -1143,7 +1143,7 @@ def main() -> int:
     tts_language = language_code(args.tts_language)
   except ValueError as error:
     parser.error(str(error))
-  if args.stt in ("whisper-cpu", "whisper-gpu", *NPU_BACKENDS) and not stt_language:
+  if args.stt in ("whisper-cpu", "whisper-gpu", "hexengine") and not stt_language:
     parser.error(f"provide a valid --stt-language for {args.stt}")
 
   api_key = read_key(args)

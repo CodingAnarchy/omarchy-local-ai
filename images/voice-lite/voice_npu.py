@@ -98,7 +98,7 @@ class NpuServer(Recognizer):
     boundary = "voice-server"
     body = b"".join(
       f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
-      for name, value in (("model", self.model), ("language", self.language), ("response_format", "json"))
+      for name, value in (("model", self.model), ("language", self.language), ("response_format", "json")) if value
     ) + (
       f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
       "Content-Type: audio/wav\r\n\r\n"
@@ -153,7 +153,8 @@ class FastFlowLM(NpuServer):
   health = "/v1/models"
 
   def __init__(self, directory: Path, language: str) -> None:
-    super().__init__(directory, language)
+    # Parakeet hears which language it is, but doesn't tell.
+    super().__init__(directory, "")
     self._start(
       ["flm", "serve", "-a", self.model, "--host", "127.0.0.1", "--port", str(PORT)],
       {"HOME": "/tmp", "FLM_MODEL_PATH": str(directory.resolve())},
@@ -168,7 +169,7 @@ class ParakeetOpenVINO(Recognizer):
   BLANK = 8192
 
   def __init__(self, directory: Path, language: str) -> None:
-    super().__init__(directory, language)
+    super().__init__(directory, "")
     import openvino
 
     core = openvino.Core()
