@@ -30,8 +30,9 @@ from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, os.environ["ENGINE_ROOT"])
 import agent_local as a
-# The machine running these tests may be in Tiny itself.
+# The machine running these tests may be in Tiny itself, or have an NPU.
 real_tiny_session, a.tiny_session = a.tiny_session, lambda: False
+real_npus, a.npus = a.npus, lambda: []
 import runpy
 bench = SimpleNamespace(**runpy.run_path(str(Path(os.environ["ENGINE_ROOT"]) / "tools/bench")))
 
@@ -600,7 +601,7 @@ with patch.object(a, "FASTRPC_NODE", str(node)), patch.object(a, "DMA_HEAP_NODE"
 
 with patch.object(a, "platform_name", return_value="aarch64-qualcomm") as platform_name, \
      patch.object(a, "amd_gpus", side_effect=list), patch.object(a, "intel_gpus", return_value=[]), \
-     patch.object(a, "nvidia_gpus", return_value=[]), patch.object(a, "qualcomm_npus", return_value=[npu]), patch.object(a, "npus", return_value=[]), \
+     patch.object(a, "nvidia_gpus", return_value=[]), patch.object(a, "qualcomm_npus", return_value=[npu]), \
      patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30}), patch("sys.stdout", new_callable=io.StringIO) as out:
   a.cmd_profile(["--json"])
   npu_profile = json.loads(out.getvalue())
@@ -640,7 +641,7 @@ for name, vendor, device in (("accel0", "0x1022", "0x17f0"), ("accel1", "0x8086"
   (dev_accel / name).touch()
 def detect_accel(memlock=2 * 2**30):
   with patch.object(a, "user_memlock_bytes", return_value=memlock), patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30}):
-    return a.npus(str(accel), str(dev_accel))
+    return real_npus(str(accel), str(dev_accel))
 amd_npu, intel_npu = detect_accel()
 check("XDNA2 and Intel NPUs are found, an older or unknown one isn't",
       (amd_npu["family"], intel_npu["family"]) == ("npu-amd-xdna2", "npu-intel") and not amd_npu["issue"] and not intel_npu["issue"]
@@ -649,7 +650,7 @@ check("only AMD's NPU needs a session that may lock its memory",
       ["lock 2 GiB" in found["issue"] for found in detect_accel(8 * 2**20)] == [True, False])
 (dev_accel / "accel1").unlink()
 check("an NPU whose node can't be opened says so", "accel1" in detect_accel()[1]["issue"])
-check("a machine without NPUs has none", a.npus("/nonexistent") == [])
+check("a machine without NPUs has none", real_npus("/nonexistent") == [])
 check("an NPU ranks below the GPU beside it, however large",
       a.choose_gpu({"gpus": [dict(amd_npu, memory_gib=999), gpu]}) is gpu)
 accel_runtime = dict(runtime, gpus=["npu-amd-xdna2"], run={"devices": ["accel"], "memlock": "2g"})
