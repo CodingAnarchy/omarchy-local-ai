@@ -201,7 +201,12 @@ MIN_AMD_UNIFIED_CU = 8
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
 INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20b": "intel-arc-b580"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
-VENDORS = ("amd", "intel", "nvidia", "qualcomm")
+VENDORS = ("amd", "intel", "npu", "nvidia", "qualcomm")
+# The NPUs in x86 processors, by PCI vendor and device (None for any). Their GPUs are other devices,
+# with runtimes of their own.
+NPU_FAMILIES = {("0x1022", "0x17f0"): "npu-amd-xdna2", ("0x8086", None): "npu-intel"}
+# AMD's driver counts an NPU's buffers as locked memory, and runtimes fall back to the CPU without it.
+NPU_MEMLOCK_GIB = 2
 # The device tree names the Snapdragon SoC. On Hexagon v81 each CDSP user process
 # has a 32-bit address space, of which 3.7 GiB is available for model buffers.
 QUALCOMM_NPU_FAMILIES = {"qcom,glymur": "qualcomm-x2-elite"}
@@ -258,9 +263,10 @@ CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # they share the host's network namespace to reach each other over the ConnectX-7 link, and
 # their API is bound to loopback by the engine.
 RUN_OPTIONS = {
-  "devices": ("render", "kfd", "cdi-nvidia", "infiniband", "fastrpc"),
+  "devices": ("render", "kfd", "cdi-nvidia", "infiniband", "fastrpc", "accel"),
   "group_add": ("keep-groups",),
-  "memlock": ("unlimited",),
+  # The most a user's services can lock is Omarchy's to set: "2g" fits within it, "unlimited" needs `link setup`.
+  "memlock": ("unlimited", f"{NPU_MEMLOCK_GIB}g"),
   "network": ("fabric",),
   # A writable tmpfs at /tmp under the read-only root, for servers that write scratch files there.
   "tmpfs": ("/tmp",),
@@ -715,6 +721,37 @@ def qualcomm_npus(dt_root="/sys/firmware/devicetree/base", config_dir=QCOM_CONFI
   }]
 
 
+def npus(accel_root="/sys/class/accel", dev_accel="/dev/accel"):
+  """The NPU in an AMD or Intel processor. Its memory is the machine's own RAM."""
+  found = []
+  for name in sorted(os.listdir(accel_root)) if os.path.isdir(accel_root) else []:
+    vendor, device = (_read(os.path.join(accel_root, name, "device", part)).strip() for part in ("vendor", "device"))
+    family = NPU_FAMILIES.get((vendor, device)) or NPU_FAMILIES.get((vendor, None))
+    if not family:
+      continue
+    node = os.path.join(dev_accel, name)
+    issue = "" if os.access(node, os.R_OK | os.W_OK) else f"Cannot open {node}. Check its permissions with ls -l."
+    if not issue and family.startswith("npu-amd") and user_memlock_bytes() < NPU_MEMLOCK_GIB * 2**30:
+      issue = f"The NPU needs to lock {NPU_MEMLOCK_GIB} GiB of memory, more than this session may. Update Omarchy and restart."
+    memory = round(gib(meminfo().get("MemTotal", 0)) / 2, 2)
+    found.append({"vendor": "npu", "family": family, "render_node": "", "accel_node": node, "vram_gib": 0, "gtt_gib": 0,
+                  "unified": True, "memory_gib": memory, "max_memory_gib": memory, "issue": issue, "sysfs": ""})
+  return found
+
+
+def user_memlock_bytes():
+  """The most memory this user's services can lock: the hard limit of the systemd that starts them."""
+  for pid in filter(str.isdigit, os.listdir("/proc")):
+    folder = f"/proc/{pid}"
+    # Processes come and go meanwhile.
+    with contextlib.suppress(OSError):
+      if _read(f"{folder}/comm").strip() == "systemd" and os.stat(folder).st_uid == os.getuid():
+        match = re.search(r"^Max locked memory\s+\S+\s+(\S+)", _read(f"{folder}/limits"), re.M)
+        if match:
+          return float("inf") if match.group(1) == "unlimited" else int(match.group(1))
+  return 0
+
+
 def nvidia_gpus():
   gpus = []
   for line in _nvidia_smi("index,name,memory.total,compute_cap,uuid,driver_version"):
@@ -750,9 +787,9 @@ def nvidia_gpus():
 
 def gpu_rank(gpu):
   """Ordering key for GPU selection: pairs outrank single nodes, discrete GPUs outrank
-  integrated ones (whose GTT share of system RAM can exceed a card's VRAM), and larger
-  memory wins ties."""
-  return (gpu.get("nodes", 1), 0 if gpu.get("unified") else 1, gpu["memory_gib"])
+  integrated ones (whose GTT share of system RAM can exceed a card's VRAM), those outrank
+  the NPU beside them, and larger memory wins ties."""
+  return (gpu.get("nodes", 1), -1 if gpu.get("vendor") == "npu" else 0 if gpu.get("unified") else 1, gpu["memory_gib"])
 
 
 def discrete_gpu(gpu):
@@ -905,6 +942,7 @@ def machine_profile():
     gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": "", "driver_version": driver})
   else:
     gpus.extend(nvidia_gpus())
+  gpus.extend(npus())
   uma_vram = sum(_uma_vram_gib(gpu) for gpu in gpus)
   profile = {"platform": platform, "ram_gib": round(ram, 2),
              "ram_class": ram_class(ram + uma_vram, spark=platform in NVIDIA_UNIFIED_FAMILIES), "gpus": gpus}
@@ -1262,7 +1300,7 @@ def validate_runtime(rid, runtime, root=None):
           errors.append(f"{where}.review: {error}")
   # The GPUs its image works on, each a vendor or a GPU class (or ["cpu"] for CPU-only runtimes),
   # and only what its devices reach: an NVIDIA GPU through CDI, an AMD or Intel one through the
-  # render node, a Qualcomm NPU through FastRPC, CPU with no GPU devices.
+  # render node, a Qualcomm NPU through FastRPC, another NPU through accel, CPU with no GPU devices.
   gpus = runtime.get("gpus")
   devices = runtime["run"].get("devices", []) if isinstance(runtime.get("run"), dict) else []
   devices = devices if isinstance(devices, list) else []
@@ -1275,11 +1313,13 @@ def validate_runtime(rid, runtime, root=None):
     for entry in gpus:
       vendor = entry.split("-")[0]
       if vendor == "qualcomm":
-        reachable = "fastrpc" in devices and not any(d in devices for d in ("render", "kfd", "cdi-nvidia"))
+        reachable = "fastrpc" in devices and not any(d in devices for d in ("render", "kfd", "cdi-nvidia", "accel"))
+      elif vendor == "npu":
+        reachable = devices == ["accel"]
       elif vendor == "nvidia":
-        reachable = "cdi-nvidia" in devices and "fastrpc" not in devices
+        reachable = "cdi-nvidia" in devices and "fastrpc" not in devices and "accel" not in devices
       else:
-        reachable = ("render" in devices and "cdi-nvidia" not in devices and "fastrpc" not in devices
+        reachable = ("render" in devices and "cdi-nvidia" not in devices and "fastrpc" not in devices and "accel" not in devices
                      and (vendor != "intel" or "kfd" not in devices))
       if not reachable:
         errors.append(f"{where}.gpus: {entry} can't be reached through devices {devices}")
@@ -3170,6 +3210,8 @@ def device_lines(runtime, gpu):
       lines.append("AddDevice=/dev/infiniband")
     elif device == "fastrpc":
       lines += [f"AddDevice={FASTRPC_NODE}", f"AddDevice={DMA_HEAP_NODE}", dsp_volume(gpu)]
+    elif device == "accel":
+      lines.append(f"AddDevice={gpu['accel_node']}")
   return lines
 
 
@@ -3247,6 +3289,8 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     lines.append("GroupAdd=keep-groups")
   if run.get("memlock") == "unlimited":
     lines.append("Ulimit=memlock=-1:-1")
+  elif run.get("memlock"):
+    lines.append(f"Ulimit=memlock={NPU_MEMLOCK_GIB * 2**30}:{NPU_MEMLOCK_GIB * 2**30}")
   if run.get("shm_size_gib"):
     lines.append(f"ShmSize={int(run['shm_size_gib'] * 1024)}m")
   # A paired unit mounts its own.
@@ -3287,6 +3331,9 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "Restart=on-failure",
     "RestartSec=10s",
   ]
+  if run.get("memlock") not in (None, "unlimited"):
+    # What the container's own limit can rise to.
+    lines.append(f"LimitMEMLOCK={NPU_MEMLOCK_GIB}G")
   # The hooks run this engine by its own path: the systemd user manager's PATH needn't hold
   # Omarchy's bin, and the engine that wrote the unit is the one that knows it.
   engine = _quote(ENGINE)
@@ -4464,13 +4511,14 @@ def prepared_shortfall(folder, size_gib):
   return size_gib * 2**30 - have
 
 
-def run_prepare(rid, models, folder, runtime, command, what):
-  """Runs a prepare command here: the file set read-only, its own folder writable, no network."""
-  stream(["podman", "run", "--rm", "--name", prepare_name(rid, 0), "--network", "none", *RANK_CONTAINER,
+def run_prepare(rid, models, folder, runtime, command, what, devices=()):
+  """Runs a prepare command here: the file set read-only, its own folder writable, no network. An
+  NPU's compiler needs the NPU."""
+  stream(["podman", "run", "--rm", "--name", prepare_name(rid, 0), "--network", "none", *RANK_CONTAINER, *devices,
           "-v", f"{models}:/models:ro", "-v", f"{folder}:/prepared", runtime["image"], *command], what)
 
 
-def prepare_setup(rid, fileset, runtime):
+def prepare_setup(rid, fileset, runtime, gpu):
   """What a single-machine runtime reads besides the file set, made before the first start and kept
   like a pair's rank 0 folder: per image and command, dropped with its file set (prune_filesets)."""
   prepare = runtime["prepare"]
@@ -4480,7 +4528,8 @@ def prepare_setup(rid, fileset, runtime):
   # One a cancelled setup left running would write the same files.
   subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
   say(f"Preparing the model's files (up to {prepare['gib']:g} GiB, minutes the first time)")
-  run_prepare(rid, fileset_dir(rid, fileset), folder, runtime, prepare["command"], "Preparing the model's files")
+  run_prepare(rid, fileset_dir(rid, fileset), folder, runtime, prepare["command"], "Preparing the model's files",
+              ["--device", gpu["accel_node"]] if "accel" in runtime.get("run", {}).get("devices", []) else [])
 
 
 def check_pair_disk(rid, manifest, runtime, pair, peer_data):
@@ -5617,7 +5666,7 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
   if runtime.get("pair"):
     pair_setup(rid, manifest, runtime, profile["pair"])
   elif runtime.get("prepare"):
-    prepare_setup(rid, fileset, runtime)
+    prepare_setup(rid, fileset, runtime, gpu)
   _, _, _, skipped = server_invocation(runtime, recipe, variant, roles, rid)
   if skipped:
     say(f"Note: runtime {recipe['runtime']} takes no {', '.join(skipped)} default; clients choose their own")
