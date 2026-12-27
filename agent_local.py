@@ -3289,8 +3289,6 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     lines.append("GroupAdd=keep-groups")
   if run.get("memlock") == "unlimited":
     lines.append("Ulimit=memlock=-1:-1")
-  elif run.get("memlock"):
-    lines.append(f"Ulimit=memlock={NPU_MEMLOCK_GIB * 2**30}:{NPU_MEMLOCK_GIB * 2**30}")
   if run.get("shm_size_gib"):
     lines.append(f"ShmSize={int(run['shm_size_gib'] * 1024)}m")
   # A paired unit mounts its own.
@@ -3332,7 +3330,8 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "RestartSec=10s",
   ]
   if run.get("memlock") not in (None, "unlimited"):
-    # What the container's own limit can rise to.
+    # The container inherits it. Declared on the container, it would also apply to each health check,
+    # which systemd runs with the usual 8 MiB, and which then couldn't enter the container.
     lines.append(f"LimitMEMLOCK={NPU_MEMLOCK_GIB}G")
   # The hooks run this engine by its own path: the systemd user manager's PATH needn't hold
   # Omarchy's bin, and the engine that wrote the unit is the one that knows it.

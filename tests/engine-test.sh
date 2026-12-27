@@ -660,8 +660,8 @@ for gpus, devices in ((["npu-intel"], ["render"]), (["npu-intel"], ["accel", "re
   check(f"{gpus[0]} can't be reached through {devices}", bool(a.validate_runtime("server", dict(runtime, gpus=gpus, run={"devices": devices}))))
 with patch.object(a, "port_for", return_value=11499):
   accel_text = a.render_container("server", recipe, accel_runtime, variant, {"model": "model"}, amd_npu, "b" * 16)
-check("an NPU's container gets its node, and the memory it may lock",
-      f"AddDevice={dev_accel / 'accel0'}" in accel_text and "Ulimit=memlock=2147483648:2147483648" in accel_text and "LimitMEMLOCK=2G" in accel_text.split("[Service]")[1], accel_text)
+check("an NPU's container gets its node, and inherits the memory it may lock, so health checks can enter it",
+      f"AddDevice={dev_accel / 'accel0'}" in accel_text and "Ulimit=memlock" not in accel_text and "LimitMEMLOCK=2G" in accel_text.split("[Service]")[1], accel_text)
 with patch.object(a, "need_disk"), patch.object(a, "stream") as streamed, patch.object(a.subprocess, "run"):
   a.prepare_setup("npu", "b" * 16, dict(accel_runtime, prepare={"command": ["compile"], "gib": 1}), intel_npu)
 argv = streamed.call_args.args[0]
